@@ -1,0 +1,201 @@
+# sed — plan
+
+How this gets finished. Read `context.md` first; that file says what `sed` is
+allowed to become, this one says in what order to build it and what to refuse
+along the way.
+
+UI/design is deliberately not decided here. The only UI question that blocks
+Phase 1 is _how the prompt is captured_, and that gets the cheapest possible
+answer (`vim.ui.input`) until we talk about it.
+
+## The one-line version
+
+Six phases. Phase 1 is the whole product (~80 lines, one file). Phases 2–3 are
+the correctness work that makes it trustworthy enough to use on real code.
+Phase 4+ only happens if something is actually missed.
+
+---
+
+## Phase 0 — verify the CLI contract (no Lua)
+
+Everything downstream depends on three facts about the installed `claude`
+binary. Find them out in a shell before writing a plugin around a guess.
+
+1. **Does `--settings` fence out plugins, hooks and skills?** This is the
+   inherited trap from `context.md`: ponytail, graphify, agent-skills and
+   claude-mem all add prose, and prose pasted over a selection corrupts the
+   buffer. The 99 workaround is a user-maintained
+   `~/.config/99/claude-settings.json`; `sed` must ship its own and pass it,
+   so the fence is not something the user can forget.
+2. **What does the flag set actually look like?** Check `claude --help` for the
+   current spelling of `--print`, `--model`, `--settings`, and whatever
+   restricts tools. 99 passes `--dangerously-skip-permissions`; a pure
+   range-in/range-out transform needs no tools at all, so prefer a settings
+   file that grants nothing over a flag that grants everything. Permission
+   prompts in a non-interactive `-p` run are a hang, not an error, so this has
+   to be settled here.
+3. **Is stdout clean?** Run a transform by hand with the fence on. If stdout is
+   exactly the code, Phase 1 reads stdout. If prose leaks through anyway, we
+   adopt 99's channel instead (below).
+
+**Deliverable:** `settings/sed.json` in the repo, plus a one-paragraph note at
+the bottom of this file recording the flags that worked and the date.
+
+### The stdout vs. temp-file decision
+
+99 does **not** read stdout. `providers.lua` spawns the process, ignores stdout
+except as status text, and on exit 0 reads the response out of a temp file the
+model was told to write (`prompt-settings.lua` → `output_file`, `read_tmp`,
+`tmp_file_location`). The reason is structural: stdout carries whatever the
+agent feels like saying, a file carries only what it was instructed to put
+there.
+
+`context.md` picks the other channel — stdout, fences stripped, anything that
+is not code treated as an error. Start there, because the temp-file route costs
+a tmp dir, a filename per request, three extra prompt rules, and a "never read
+this file" instruction the model sometimes disobeys anyway.
+
+Condition for switching: if Phase 0 or early real use shows commentary on
+stdout _with the settings fence in place_. Mark it in code as
+`shortcut: stdout is the response channel, move to a temp file if commentary
+survives the settings fence`.
+
+---
+
+## Phase 1 — the transform (the whole product)
+
+One file, `lua/sed/init.lua`. Everything `context.md`'s **Shape** section lists,
+and nothing else.
+
+1. `setup(opts)` — stores `model` and nothing that isn't needed yet.
+2. `transform()` from visual mode:
+   - normalize the visual selection to a **line-wise** range (see below)
+   - `vim.ui.input` for the prompt; empty prompt aborts
+   - set one extmark over the range
+   - build the prompt: user ask, selection text, file path, filetype, and ±N
+     lines around the selection
+   - `vim.system({...}, { text = true }, vim.schedule_wrap(on_exit))`
+   - on exit 0: strip fences, validate, replace the extmark region
+   - on non-zero exit or failed validation: `vim.notify` and touch nothing
+
+### Two simplifications over 99, taken on purpose
+
+**One range extmark, not two marks plus a hack.** 99 sets a mark on the line
+_above_ the selection and a second at the end (`ops/marks.lua`
+`mark_above_range`, `ops/over-range.lua`), then has to insert a blank first line
+into the replacement to compensate — their own code calls it a HACK. Neovim
+extmarks take `end_row`/`end_col` and per-end gravity, so one mark with
+`right_gravity = false` and `end_right_gravity = true` tracks the region
+directly, survives edits on either side, and needs no compensating blank line.
+
+**Line-wise ranges only.** `geo.lua`'s `from_visual_selection` spends ~40 lines
+on charwise edge cases: visual-line mode reports the end column as int-max,
+`'>` can sit past the end of the buffer, and the buffer can be empty (their
+comment says Sentry caught that one). Expanding any selection to whole lines
+deletes all three bugs and matches every edit in `context.md`'s real use case —
+those are all block replacements. Record the restriction in the README rather
+than hiding it.
+
+### Validation (the part that is not optional)
+
+The buffer is overwritten with no review gate, so output validation _is_ the
+review gate. Minimum: strip a leading/trailing fence pair; reject empty output;
+reject output that still looks like prose after stripping. Cheap heuristic to
+start — a fence with a language tag plus leading text, or output whose first
+line ends in a colon or reads as a sentence. Rejection notifies and leaves the
+buffer untouched, same as a non-zero exit.
+
+**Checkpoint:** one real edit from `Work/playwright-automation` lands correctly
+via `:Lazy reload sed`.
+
+---
+
+## Phase 2 — the guards, with tests
+
+New non-trivial logic gets a check. Test harness copied in _approach_ from 99's
+`AGENTS.md`: plenary busted, a `scripts/tests/minimal.vim`, and an injectable
+fake runner so a spec can resolve a request synchronously instead of spawning
+`claude`. That injection point is the only "flexibility" worth building — it is
+what makes everything below testable.
+
+Specs to write:
+
+- fence stripping: bare output, single fence, fence with language tag, fenced
+  output containing an inner fence
+- prose rejection leaves the buffer byte-identical
+- non-zero exit leaves the buffer byte-identical
+- the extmark survives edits above the region and still replaces the right lines
+- the region was deleted while the request was in flight → abort with a notify,
+  never insert at the collapsed point (99 hits this too and calls it fatal in
+  `over-range.lua`)
+- `Makefile` with `lua_test` and a `pr_ready` that also runs stylua + luacheck
+
+---
+
+## Phase 3 — parallel, proved
+
+`context.md` keeps parallel requests, and they are nearly free: each transform
+closes over its own extmark and its own process handle, so there is no shared
+state to manage. Explicitly **not** building 99's `state.lua` +
+`state/tracking.lua` + on-disk serialization — that exists to drive a status
+window and to survive restarts, and we have neither.
+
+One spec: two requests in flight over two regions of the same buffer, resolved
+out of order, both land in the right place.
+
+---
+
+## Phase 4 — only if missed
+
+In rough order of likelihood, each ~10 lines:
+
+- `:Sed {prompt}` as a range command, so `:'<,'>Sed ...` works and the prompt
+  can come from the command line instead of a popup
+- repeat the last prompt on a new selection
+- a named-prompt table in `setup()` for the four recurring edits in
+  `context.md` (locators, parametrize, collapse asserts, match conventions)
+
+Nothing here gets built speculatively. Refuse on sight everything in
+`context.md`'s **Not in scope until missed** list — status window, throbber,
+model pickers, telescope/fzf, quickfix, work items, LSP context, treesitter
+queries, persistent state, diff review UI. That list is most of why 99 is
+~9,800 lines.
+
+---
+
+## Phase 5 — ship it to yourself
+
+README (what it does, the line-wise restriction, the settings fence, 99 credit
+as inspiration), the `dev = true` lazy spec from `context.md`, and then use it
+for a week on real Playwright work before adding anything.
+
+---
+
+## What we take from 99, and what we leave
+
+| 99                                                                       | sed                                                                                                                                           |
+| ------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------- |
+| Extmarks for the target region                                           | **Take.** The one idea that makes async edits safe.                                                                                           |
+| Parallel independent requests                                            | **Take.** Free, and it's half of why 99 feels good.                                                                                           |
+| Prompt typed where the code is                                           | **Take.** The whole point.                                                                                                                    |
+| Settings fence so plugins can't inject prose                             | **Take, and ship it** instead of leaving it to user config.                                                                                   |
+| Fake-provider test harness                                               | **Take the approach.** Makes async behavior testable.                                                                                         |
+| Temp file as the response channel                                        | **Leave, reversibly.** Stdout first; switch if prose leaks.                                                                                   |
+| Mark-above-range + blank-line hack                                       | **Leave.** A range extmark does it without the hack.                                                                                          |
+| Charwise visual edge cases                                               | **Leave.** Line-wise only.                                                                                                                    |
+| LSP symbol context (`editor/lsp.lua`)                                    | **Leave, knowingly.** This is most of why 99's output lands; ±N lines is the cheap substitute. Revisit only if output quality is visibly bad. |
+| Treesitter enclosing-function queries                                    | **Leave.** The selection is the range.                                                                                                        |
+| Status window, throbber, pickers, quickfix, work items, persistent state | **Leave.**                                                                                                                                    |
+| A planning layer                                                         | **Leave.** `claudecode.nvim` owns that.                                                                                                       |
+
+## Rules for doing the work
+
+- **No code from 99.** It has no LICENSE. Read `99.txt` to understand a
+  problem, then close it and write the solution. Never paste, never translate
+  line-for-line.
+- `99.txt` is a verbatim dump of unlicensed source. Keep it untracked —
+  `.gitignore` it before the next commit.
+- Neovim API over Lua stdlib, per 99's own `AGENTS.md`; this is a plugin, not a
+  Lua project.
+- Every shortcut gets a `shortcut: <limit>, <when to upgrade>` comment.
+- No dependency beyond plenary (tests only).
